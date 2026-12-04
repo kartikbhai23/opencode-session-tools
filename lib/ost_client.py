@@ -1,0 +1,87 @@
+"""Minimal client for the local OpenCode service API (loopback only, standard library only).
+
+The service description is a JSON file {"url": "http://127.0.0.1:PORT", "password": "..."}.
+Default location: ~/.local/state/opencode/service.json (override with OPENCODE_SERVICE_JSON).
+The credential stays inside the client object and is never printed or logged.
+"""
+import base64, json, os, re, time, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+
+
+class ServiceError(Exception):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect so the Authorization header can never be sent to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+SESSION_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def session_path(sid, suffix=""):
+    """/api/session/<id><suffix> with the id validated and percent-encoded."""
+    if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+        raise ServiceError("invalid session id (only letters, digits, _ and - are allowed)")
+    return "/api/session/" + urllib.parse.quote(sid, safe="") + suffix
+
+
+def service_file():
+    return Path(os.environ.get("OPENCODE_SERVICE_JSON") or Path.home() / ".local/state/opencode/service.json")
+
+
+def state_dir():
+    d = Path(os.environ.get("OPENCODE_TOOLS_STATE") or Path.home() / ".local/state/opencode-session-tools")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+class Api:
+    def __init__(self, path=None, retries=3, backoff=0.5):
+        info = json.loads(Path(path or service_file()).read_text())
+        url = str(info["url"]).rstrip("/")
+        if not re.match(r"^http://(127\.0\.0\.1|localhost)(:\d+)?$", url):
+            raise ServiceError("the service is not local (only 127.0.0.1 or localhost is allowed)")
+        self._url = url
+        token = base64.b64encode(("opencode:" + info.get("password", "")).encode()).decode()
+        self._headers = {"Authorization": "Basic " + token, "Content-Type": "application/json"}
+        self.retries, self.backoff = retries, backoff
+
+    def __repr__(self):
+        return "Api(<local>)"
+
+    def call(self, method, route, body=None, timeout=15):
+        data = json.dumps(body).encode() if body is not None else None
+        last = None
+        for i in range(self.retries):
+            try:
+                req = urllib.request.Request(self._url + route, data=data, method=method, headers=self._headers)
+                with _OPENER.open(req, timeout=timeout) as resp:
+                    raw = resp.read()
+                return json.loads(raw) if raw else {}
+            except urllib.error.HTTPError as e:
+                last = "HTTP %d" % e.code
+                e.close()
+                if e.code not in (429, 502, 503, 504):
+                    raise ServiceError(last) from None
+            except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+                reason = getattr(e, "reason", e)
+                last = type(reason).__name__
+                # never repeat a POST that may already have been accepted
+                if method != "GET" and not isinstance(reason, ConnectionRefusedError):
+                    raise ServiceError(last) from None
+            except ValueError:
+                raise ServiceError("response is not JSON") from None
+            if i + 1 < self.retries:
+                time.sleep(self.backoff * (2 ** i))
+        raise ServiceError(last or "failed")
+
+    def active_sessions(self):
+        return (self.call("GET", "/api/session/active") or {}).get("data") or {}
+
+    def session(self, sid):
+        return (self.call("GET", session_path(sid)) or {}).get("data") or {}

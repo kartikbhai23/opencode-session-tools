@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""session-cap: read-only check of how many OpenCode sessions are working right now, against a cap.
+
+  session-cap [--cap N] [--match REGEX] [--wait [--max-min M]] [--json]
+
+Counts the sessions in the service's active set. With --match, only those whose session record
+(as JSON text) matches the regular expression (for example a model name) are counted.
+It never touches a session. Meant to be run before launching one more parallel agent.
+Exit codes: 0 there is room for one more; 1 the cap is reached; 124 --wait gave up; 2 usage; 3 service error.
+"""
+import argparse, json, os, re, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from ost_client import Api, ServiceError  # noqa: E402
+
+
+def count(api, match=None):
+    active = api.active_sessions()
+    if not match:
+        return len(active)
+    rx = re.compile(match, re.I)
+    return sum(1 for sid in active if rx.search(json.dumps(api.session(sid))))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="session-cap", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--cap", type=int, default=int(os.environ.get("SESSION_CAP", 10)))
+    ap.add_argument("--match")
+    ap.add_argument("--wait", action="store_true")
+    ap.add_argument("--max-min", type=float, default=0)
+    ap.add_argument("--poll", type=float, default=20)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    deadline = time.time() + a.max_min * 60 if a.max_min else None
+    try:
+        api = Api()
+        while True:
+            n = count(api, a.match)
+            room = n < a.cap
+            if room or not a.wait:
+                break
+            if deadline and time.time() > deadline:
+                print(json.dumps({"working": n, "cap": a.cap, "room": False}) if a.json else "timeout: %d/%d" % (n, a.cap))
+                return 124
+            time.sleep(a.poll)
+    except (ServiceError, OSError, KeyError, ValueError) as e:
+        print("error: %s" % str(e)[:200], file=sys.stderr)
+        return 3
+    print(json.dumps({"working": n, "cap": a.cap, "room": room}) if a.json else "%d/%d working, %s" % (n, a.cap, "room for one more" if room else "cap reached"))
+    return 0 if room else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

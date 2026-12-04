@@ -1,0 +1,3 @@
+# one session id per line
+session-one
+session-two  # comments are allowed

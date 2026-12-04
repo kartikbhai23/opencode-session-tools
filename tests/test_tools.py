@@ -1,0 +1,334 @@
+import base64, datetime as dt, http.server, json, os, subprocess, sys, tempfile, threading, time, unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "bin"
+sys.path.insert(0, str(ROOT / "lib"))
+import ost_client  # noqa: E402
+
+PASSWORD = "test-password"
+
+
+class Fake:
+    """A fake local OpenCode service that records requests."""
+
+    def __init__(self):
+        self.active = {}
+        self.sessions = {}
+        self.paused = set()
+        self.requests = []
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _auth(self):
+                want = "Basic " + base64.b64encode(("opencode:" + PASSWORD).encode()).decode()
+                if self.headers.get("Authorization") != want:
+                    self.send_response(401); self.end_headers(); return False
+                return True
+
+            def _send(self, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(data)
+
+            def do_GET(self):
+                if not self._auth():
+                    return
+                outer.requests.append(("GET", self.path, None))
+                if self.path == "/api/session/active":
+                    return self._send({"data": outer.active})
+                if self.path.startswith("/api/session/"):
+                    return self._send({"data": outer.sessions.get(self.path.rsplit("/", 1)[1], {})})
+                self.send_response(404); self.end_headers()
+
+            def do_POST(self):
+                if not self._auth():
+                    return
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                outer.requests.append(("POST", self.path, body))
+                if self.path.endswith("/command"):
+                    sid = self.path.split("/")[3]
+                    if body.get("text") == "resume":
+                        outer.paused.discard(sid)
+                        return self._send({"message": "Goal resumed"})
+                    return self._send({"message": "Goal paused" if sid in outer.paused else "Goal active"})
+                return self._send({"ok": True})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown(); self.server.server_close()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.fake = Fake()
+        self.tmp = Path(tempfile.mkdtemp())
+        self.svc = self.tmp / "service.json"
+        self.svc.write_text(json.dumps({"url": self.fake.url, "password": PASSWORD}))
+        self.env = {**os.environ, "OPENCODE_SERVICE_JSON": str(self.svc), "OPENCODE_TOOLS_STATE": str(self.tmp / "state")}
+
+    def tearDown(self):
+        self.fake.close()
+
+    def run_tool(self, name, *args, env=None):
+        return subprocess.run([sys.executable, str(BIN / name), *map(str, args)], capture_output=True, text=True, env={**self.env, **(env or {})}, timeout=60)
+
+    def posts(self):
+        return [r for r in self.fake.requests if r[0] == "POST"]
+
+
+class Sink:
+    """A second local server that records the headers it receives (the redirect target)."""
+
+    def __init__(self):
+        outer = self
+        self.seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.seen.append(dict(self.headers)); self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+
+            do_POST = do_GET
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://localhost:%d" % self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown(); self.server.server_close()
+
+
+class Redirector:
+    def __init__(self, target):
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(302); self.send_header("Location", target + self.path); self.end_headers()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0))); self.do_GET()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown(); self.server.server_close()
+
+
+class Client(Base):
+    def test_redirects_are_never_followed_and_credentials_never_leave(self):
+        sink = Sink(); red = Redirector(sink.url)
+        try:
+            self.svc.write_text(json.dumps({"url": red.url, "password": PASSWORD}))
+            api = ost_client.Api(self.svc)
+            with self.assertRaises(ost_client.ServiceError):
+                api.active_sessions()
+            with self.assertRaises(ost_client.ServiceError):
+                api.call("POST", "/api/session/sess-a/prompt", {"text": "x"})
+            self.assertEqual(sink.seen, [], "the redirect target must receive no request at all")
+        finally:
+            sink.close(); red.close()
+
+    def test_session_id_is_validated_and_encoded(self):
+        self.assertEqual(ost_client.session_path("sess-A_1", "/prompt"), "/api/session/sess-A_1/prompt")
+        for bad in ("", "a/b", "../x", "a b", "a?x=1", "a%2fb", "x\n", None):
+            with self.assertRaises(ost_client.ServiceError):
+                ost_client.session_path(bad)
+
+    def test_tools_reject_a_malicious_session_id_without_any_request(self):
+        for tool, args in (("opencode-wake", ["--session", "../x", "--message", "m"]), ("opencode-goal-resume", ["a/b"])):
+            r = self.run_tool(tool, *args)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual([x for x in self.fake.requests if "prompt" in x[1] or "command" in x[1]], [])
+
+    def test_rejects_non_local_service(self):
+        self.svc.write_text(json.dumps({"url": "http://example.test:1", "password": "x"}))
+        with self.assertRaises(ost_client.ServiceError):
+            ost_client.Api(self.svc)
+
+    def test_repr_hides_credential(self):
+        self.assertNotIn(PASSWORD, repr(ost_client.Api(self.svc)))
+
+    def test_wrong_password_is_an_error(self):
+        self.svc.write_text(json.dumps({"url": self.fake.url, "password": "nope"}))
+        with self.assertRaises(ost_client.ServiceError):
+            ost_client.Api(self.svc).active_sessions()
+
+
+class Wake(Base):
+    def test_sends_message_to_idle_session(self):
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hello")
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("sent", r.stdout)
+        method, route, body = self.posts()[-1]
+        self.assertEqual(route, "/api/session/sess-a/prompt"); self.assertIn("hello", body["text"]); self.assertNotIn("delivery", body)
+
+    def test_busy_session_gets_queue_delivery(self):
+        self.fake.active = {"sess-a": {}}
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi")
+        self.assertIn("queued", r.stdout); self.assertEqual(self.posts()[-1][2]["delivery"], "queue")
+
+    def test_busy_skip(self):
+        self.fake.active = {"sess-a": {}}
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--if-busy", "skip")
+        self.assertEqual(r.returncode, 10); self.assertEqual(self.posts(), [])
+
+    def test_dry_run_sends_nothing(self):
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--dry-run")
+        self.assertEqual(r.returncode, 0); self.assertIn("dry-run", r.stdout); self.assertEqual(self.posts(), [])
+
+    def test_daily_cap(self):
+        for _ in range(2):
+            self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--daily-cap", "2")
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--daily-cap", "2")
+        self.assertEqual(r.returncode, 10); self.assertIn("daily-cap", r.stdout); self.assertEqual(len(self.posts()), 2)
+
+    def test_idempotency_key(self):
+        self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--key", "k1")
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--key", "k1")
+        self.assertEqual(r.returncode, 10); self.assertIn("duplicate-key", r.stdout)
+        self.assertEqual(self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--key", "k2").returncode, 0)
+
+    def test_debounce_only_for_self_caused_events(self):
+        self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi")
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--origin", "sess-a")
+        self.assertIn("debounced", r.stdout)
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--origin", "sess-other")
+        self.assertEqual(r.returncode, 0)
+
+    def test_after_file_waits_then_sends(self):
+        trigger = self.tmp / "done.flag"
+        threading.Timer(0.7, lambda: trigger.write_text("x")).start()
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--after-file", trigger, "--timeout", "20")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_after_line_matches_regex(self):
+        log = self.tmp / "app.log"; log.write_text("old ERROR line\n")
+        threading.Timer(0.7, lambda: log.write_text(log.read_text() + "all fine\nBUILD FAILED now\n")).start()
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--after-line", log, "BUILD FAILED", "--timeout", "20")
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("BUILD FAILED", self.posts()[-1][2]["text"])
+
+    def test_after_pid_and_timeout(self):
+        p = subprocess.Popen(["sleep", "30"])
+        try:
+            r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--after-pid", p.pid, "--timeout", "1")
+            self.assertEqual(r.returncode, 124)
+        finally:
+            p.kill(); p.wait()
+        q = subprocess.Popen(["true"]); q.wait()
+        self.assertEqual(self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi", "--after-pid", q.pid, "--timeout", "10").returncode, 0)
+
+    def test_service_down_is_error_exit_1(self):
+        self.svc.write_text(json.dumps({"url": "http://127.0.0.1:1", "password": "x"}))
+        r = self.run_tool("opencode-wake", "--session", "sess-a", "--message", "hi")
+        self.assertEqual(r.returncode, 1)
+
+
+class GoalResume(Base):
+    def test_resumes_only_paused_goals(self):
+        self.fake.paused = {"sess-p"}
+        r = self.run_tool("opencode-goal-resume", "sess-p", "sess-ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("resumed: sess-p", r.stdout); self.assertIn("skip (not paused): sess-ok", r.stdout)
+        resumes = [p for p in self.posts() if p[2].get("text") == "resume"]
+        self.assertEqual([p[1] for p in resumes], ["/api/session/sess-p/command"])
+
+    def test_dry_run_and_file_list(self):
+        self.fake.paused = {"sess-p"}
+        lst = self.tmp / "list.txt"; lst.write_text("# sessions\nsess-p  # first\n\nsess-p\n")
+        r = self.run_tool("opencode-goal-resume", "--file", lst, "--dry-run")
+        self.assertIn("would resume: sess-p", r.stdout)
+        self.assertEqual([p for p in self.posts() if p[2].get("text") == "resume"], [])
+
+    def test_no_sessions_is_usage_error(self):
+        self.assertEqual(self.run_tool("opencode-goal-resume").returncode, 2)
+
+
+class SessionCap(Base):
+    def test_room_and_cap(self):
+        self.fake.active = {"a": {}, "b": {}}
+        self.assertEqual(self.run_tool("session-cap", "--cap", "3").returncode, 0)
+        r = self.run_tool("session-cap", "--cap", "2", "--json")
+        self.assertEqual(r.returncode, 1); self.assertEqual(json.loads(r.stdout), {"working": 2, "cap": 2, "room": False})
+
+    def test_match_filters_by_session_record(self):
+        self.fake.active = {"a": {}, "b": {}, "c": {}}
+        self.fake.sessions = {"a": {"model": "big-model"}, "b": {"model": "small"}, "c": {"model": "big-model"}}
+        r = self.run_tool("session-cap", "--cap", "3", "--match", "big-model", "--json")
+        self.assertEqual(json.loads(r.stdout)["working"], 2)
+
+    def test_wait_gives_up_with_124(self):
+        self.fake.active = {"a": {}}
+        r = self.run_tool("session-cap", "--cap", "1", "--wait", "--max-min", "0.01", "--poll", "0.2")
+        self.assertEqual(r.returncode, 124)
+
+    def test_wait_returns_when_room_appears(self):
+        self.fake.active = {"a": {}}
+        threading.Timer(0.8, lambda: self.fake.active.clear()).start()
+        r = self.run_tool("session-cap", "--cap", "1", "--wait", "--poll", "0.2")
+        self.assertEqual(r.returncode, 0)
+
+    def test_service_error_is_3(self):
+        self.svc.write_text(json.dumps({"url": "http://127.0.0.1:1", "password": "x"}))
+        self.assertEqual(self.run_tool("session-cap").returncode, 3)
+
+
+class QuotaWait(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("quota_wait", str(BIN / "quota-wait"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.m = importlib.util.module_from_spec(spec); loader.exec_module(cls.m)
+
+    def test_available_account_means_no_wait(self):
+        self.assertEqual(self.m.ready_at([{"windows": [{"exhausted": False}]}], 0), 0.0)
+
+    def test_earliest_account_and_latest_window(self):
+        accs = [{"windows": [{"exhausted": True, "resetAt": 100_000}, {"exhausted": True, "resetAt": 500_000}]},
+                {"windows": [{"exhausted": True, "resetAt": 300_000}]}]
+        self.assertEqual(self.m.ready_at(accs, 0), 300.0)
+
+    def test_no_reset_data_is_none(self):
+        self.assertIsNone(self.m.ready_at([{"windows": [{"exhausted": True}]}], 0))
+
+    def test_parse_until(self):
+        self.assertEqual(self.m.parse_until("+90", 0), 90.0)
+        self.assertEqual(self.m.parse_until("150", 100), 50.0)
+
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(BIN / "quota-wait"), *map(str, args)], capture_output=True, text=True, timeout=30)
+
+    def test_cli_dry_run_reports_wait_and_caps_it(self):
+        f = Path(tempfile.mkdtemp()) / "a.json"
+        f.write_text(json.dumps([{"name": "secret-name", "windows": [{"exhausted": True, "resetAt": int((time.time() + 99999) * 1000)}]}]))
+        r = self.run_cli("--accounts", f, "--max-wait", "100", "--margin", "5", "--dry-run", "--json")
+        info = json.loads(r.stdout)
+        self.assertEqual(info["wait_seconds"], 105); self.assertNotIn("secret-name", r.stdout)
+
+    def test_cli_no_data_falls_back(self):
+        f = Path(tempfile.mkdtemp()) / "a.json"
+        f.write_text(json.dumps([{"windows": [{"exhausted": True}]}]))
+        info = json.loads(self.run_cli("--accounts", f, "--no-data", "30", "--margin", "0", "--dry-run", "--json").stdout)
+        self.assertEqual((info["wait_seconds"], info["source"]), (30, "no-data"))
+
+    def test_cli_runs_command_once_after_zero_wait(self):
+        r = self.run_cli("--until", "+0", "--margin", "0", "--", "sh", "-c", "exit 4")
+        self.assertEqual(r.returncode, 4)
+
+    def test_cli_usage_error(self):
+        self.assertEqual(self.run_cli().returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

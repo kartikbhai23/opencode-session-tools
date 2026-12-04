@@ -1,0 +1,53 @@
+English | [Español](README.es.md)
+
+# opencode-session-tools
+
+Small, dependency-free command-line tools that drive [OpenCode](https://opencode.ai) agent sessions through its **local service API** (loopback only). No model is called by any of them.
+
+| Tool | What it does |
+| --- | --- |
+| `bin/opencode-wake` | Send, or queue if the session is busy, a message to a session when an event happens (a process ends, a file appears, a log line matches). Has guards: debounce for self-caused events, a daily cap per session, an idempotency key. |
+| `bin/opencode-goal-resume` | Resume paused goals (for example after a server restart). It asks the goal status first and only resumes the ones that are paused; it never creates or changes goals. |
+| `bin/quota-wait` | Sleep exactly until quota is back (one sleep, no polling), from a JSON file with reset times or from `--until`, then retry a command once. |
+| `bin/session-cap` | Read-only count of sessions working right now against a cap, with optional `--wait`. Run it before launching one more parallel agent. |
+
+## Install
+
+```sh
+git clone <this repo> && cd opencode-session-tools && chmod +x bin/*
+export PATH="$PWD/bin:$PATH"
+```
+
+Python 3.8+. The tools read the service description from `~/.local/state/opencode/service.json` (`{"url": "http://127.0.0.1:PORT", "password": "..."}`); change it with `OPENCODE_SERVICE_JSON`. State (logs for the guards) goes to `~/.local/state/opencode-session-tools` (`OPENCODE_TOOLS_STATE`). The credential never leaves the process: it is not printed or logged, and non-loopback URLs are refused. See `examples/` for sample files.
+
+## Examples
+
+```sh
+# tell a session when a long build ends, queued if it is busy, at most once per key
+opencode-wake --session session-example --message "build finished, check the result" --after-pid 12345 --key build-42
+
+# resume goals listed in a file
+opencode-goal-resume --file examples/sessions.example.txt --dry-run
+
+# wait for the first account to recover, then retry once
+quota-wait --accounts examples/accounts.example.json --margin 60 -- ./run-job.sh
+
+# only launch another agent if fewer than 8 are working
+session-cap --cap 8 --wait --max-min 30 && ./launch-agent.sh
+```
+
+Exit codes are documented in each tool's `--help` (for example `opencode-wake`: 10 means a guard skipped the message, 124 means the wait timed out).
+
+## Limits
+
+The endpoints used (`/api/session/active`, `/api/session/{id}`, `/api/session/{id}/prompt`, `/api/session/{id}/command`) belong to the OpenCode version you run and may change; the tests run against a fake local service, not against a real one. `session-cap --match` filters on the session record as JSON text, which is a heuristic.
+
+## Tests
+
+```sh
+bash tests/run.sh
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

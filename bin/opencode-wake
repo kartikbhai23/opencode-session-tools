@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""opencode-wake: send (or queue) a message to an OpenCode session when an event happens. No model involved.
+
+  opencode-wake --session ID --message TEXT
+      [--after-pid PID | --after-file PATH | --after-line FILE REGEX] [--timeout SECONDS]
+      [--origin ID] [--daily-cap 6] [--debounce-min 15] [--if-busy queue|skip]
+      [--key KEY] [--key-hours 24] [--dry-run] [--json]
+
+Guards, in order: debounce (an event caused by the session itself does not wake it again within
+--debounce-min), daily cap per session, idempotency key, then busy check (queue the message or skip).
+Exit codes: 0 sent, queued or dry run; 10 skipped by a guard; 124 timed out waiting; 1 service error; 2 usage.
+"""
+import argparse, datetime as dt, json, os, re, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from ost_client import Api, ServiceError, session_path, state_dir  # noqa: E402
+
+
+def history(path):
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def wait_event(args, poll=0.5):
+    """Block until the trigger fires. Returns the event text, or None on timeout."""
+    deadline = time.time() + args.timeout if args.timeout else None
+    pos = 0
+    if args.after_line:
+        try:
+            pos = os.path.getsize(args.after_line[0])
+        except OSError:
+            pos = 0
+    while True:
+        if args.after_pid:
+            try:
+                os.kill(args.after_pid, 0)
+            except ProcessLookupError:
+                return "process %d ended" % args.after_pid
+            except PermissionError:
+                pass
+        elif args.after_file:
+            if os.path.exists(args.after_file):
+                return "file %s exists" % args.after_file
+        elif args.after_line:
+            f, rx = args.after_line
+            try:
+                with open(f, "r", errors="replace") as fh:
+                    fh.seek(pos)
+                    chunk = fh.read()
+                    pos = fh.tell()
+                for line in chunk.splitlines():
+                    if re.search(rx, line):
+                        return line[:300]
+            except OSError:
+                pass
+        else:
+            return "manual"
+        if deadline and time.time() > deadline:
+            return None
+        time.sleep(poll)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="opencode-wake", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--session", required=True)
+    ap.add_argument("--message", required=True)
+    ap.add_argument("--after-pid", type=int)
+    ap.add_argument("--after-file")
+    ap.add_argument("--after-line", nargs=2, metavar=("FILE", "REGEX"))
+    ap.add_argument("--timeout", type=float, default=0)
+    ap.add_argument("--origin")
+    ap.add_argument("--daily-cap", type=int, default=6)
+    ap.add_argument("--debounce-min", type=float, default=15)
+    ap.add_argument("--if-busy", choices=["queue", "skip"], default="queue")
+    ap.add_argument("--key")
+    ap.add_argument("--key-hours", type=float, default=24)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+
+    def finish(result, code, **extra):
+        if a.json:
+            print(json.dumps({"result": result, "session": a.session, **extra}))
+        else:
+            print("%s %s%s" % (result, a.session, (" " + json.dumps(extra)) if extra else ""))
+        return code
+
+    event = wait_event(a)
+    if event is None:
+        return finish("timeout", 124)
+    now = dt.datetime.now()
+    log = state_dir() / "wake-log.jsonl"
+    hist = [r for r in history(log) if r.get("session") == a.session and r.get("result") in ("sent", "queued")]
+
+    def recent(minutes):
+        out = []
+        for r in hist:
+            try:
+                if dt.datetime.fromisoformat(r["ts"]) >= now - dt.timedelta(minutes=minutes):
+                    out.append(r)
+            except (KeyError, ValueError):
+                pass
+        return out
+
+    if a.origin == a.session and a.debounce_min > 0 and recent(a.debounce_min):
+        return finish("debounced", 10)
+    today = now.date().isoformat()
+    if sum(1 for r in hist if str(r.get("ts", "")).startswith(today)) >= a.daily_cap:
+        return finish("daily-cap", 10)
+    if a.key and any(r.get("key") == a.key for r in recent(a.key_hours * 60)):
+        return finish("duplicate-key", 10)
+    try:
+        api = Api()
+        busy = a.session in api.active_sessions()
+        if busy and a.if_busy == "skip":
+            return finish("busy", 10)
+        body = {"text": "[opencode-wake] %s\nEvent: %s" % (a.message, event[:300]),
+                "metadata": {"origin": "opencode-wake", **({"key": a.key} if a.key else {})}}
+        if busy:
+            body["delivery"] = "queue"
+        if a.dry_run:
+            return finish("dry-run", 0, busy=busy)
+        api.call("POST", session_path(a.session, "/prompt"), body)
+    except (ServiceError, OSError, KeyError, ValueError) as e:
+        return finish("error", 1, reason=str(e)[:200])
+    result = "queued" if busy else "sent"
+    with open(log, "a") as fh:
+        fh.write(json.dumps({"ts": now.isoformat(), "session": a.session, "result": result, "key": a.key}) + "\n")
+    return finish(result, 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

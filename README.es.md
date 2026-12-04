@@ -1,0 +1,53 @@
+[English](README.md) | Español
+
+# opencode-session-tools
+
+Herramientas de línea de comandos pequeñas y sin dependencias que manejan sesiones de agentes de [OpenCode](https://opencode.ai) mediante su **API de servicio local** (solo loopback). Ninguna llama a un modelo.
+
+| Herramienta | Qué hace |
+| --- | --- |
+| `bin/opencode-wake` | Envía, o encola si la sesión está ocupada, un mensaje a una sesión cuando ocurre un evento (termina un proceso, aparece un archivo, coincide una línea de un registro). Tiene frenos: antirrebote para eventos causados por la propia sesión, tope diario por sesión y clave de idempotencia. |
+| `bin/opencode-goal-resume` | Reanuda goals pausados (por ejemplo tras reiniciar el servidor). Primero consulta el estado y solo reanuda los pausados; nunca crea ni cambia goals. |
+| `bin/quota-wait` | Duerme exactamente hasta que vuelve la cuota (un solo sleep, sin sondeo), a partir de un JSON con horas de reinicio o de `--until`, y reintenta un comando una vez. |
+| `bin/session-cap` | Cuenta, solo lectura, las sesiones que trabajan ahora frente a un tope, con `--wait` opcional. Úsalo antes de lanzar un agente paralelo más. |
+
+## Instalación
+
+```sh
+git clone <este repositorio> && cd opencode-session-tools && chmod +x bin/*
+export PATH="$PWD/bin:$PATH"
+```
+
+Python 3.8+. Las herramientas leen la descripción del servicio de `~/.local/state/opencode/service.json` (`{"url": "http://127.0.0.1:PUERTO", "password": "..."}`); cámbialo con `OPENCODE_SERVICE_JSON`. El estado (registros de los frenos) va a `~/.local/state/opencode-session-tools` (`OPENCODE_TOOLS_STATE`). La credencial no sale del proceso: no se imprime ni se registra, y se rechazan las URL que no sean loopback. Hay archivos de ejemplo en `examples/`.
+
+## Ejemplos
+
+```sh
+# avisar a una sesión cuando termina una compilación larga, en cola si está ocupada, una vez por clave
+opencode-wake --session session-example --message "build finished, check the result" --after-pid 12345 --key build-42
+
+# reanudar los goals de una lista
+opencode-goal-resume --file examples/sessions.example.txt --dry-run
+
+# esperar a que se recupere la primera cuenta y reintentar una vez
+quota-wait --accounts examples/accounts.example.json --margin 60 -- ./run-job.sh
+
+# lanzar otro agente solo si trabajan menos de 8
+session-cap --cap 8 --wait --max-min 30 && ./launch-agent.sh
+```
+
+Los códigos de salida están en el `--help` de cada herramienta (por ejemplo `opencode-wake`: 10 significa que un freno omitió el mensaje, 124 que se agotó la espera).
+
+## Límites
+
+Los endpoints usados (`/api/session/active`, `/api/session/{id}`, `/api/session/{id}/prompt`, `/api/session/{id}/command`) pertenecen a la versión de OpenCode que ejecutes y pueden cambiar; las pruebas usan un servicio local falso, no uno real. `session-cap --match` filtra sobre el registro de la sesión como texto JSON, lo cual es una heurística.
+
+## Pruebas
+
+```sh
+bash tests/run.sh
+```
+
+## Licencia
+
+MIT, ver [LICENSE](LICENSE).

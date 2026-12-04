@@ -1,0 +1,4 @@
+[
+  {"name": "account-a", "windows": [{"exhausted": true, "resetAt": 1893456000000}, {"exhausted": false}]},
+  {"name": "account-b", "windows": [{"exhausted": true, "resetAt": 1893459600000}]}
+]
