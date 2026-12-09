@@ -253,6 +253,18 @@ class GoalResume(Base):
     def test_no_sessions_is_usage_error(self):
         self.assertEqual(self.run_tool("opencode-goal-resume").returncode, 2)
 
+    def test_missing_service_file_is_1(self):
+        self.env["OPENCODE_SERVICE_JSON"] = str(self.tmp / "missing-service.json")
+        r = self.run_tool("opencode-goal-resume", "sess-p")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error:", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_missing_file_flag_is_2(self):
+        r = self.run_tool("opencode-goal-resume", "--file", self.tmp / "missing.txt")
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("Traceback", r.stderr)
+
 
 class SessionCap(Base):
     def test_room_and_cap(self):
