@@ -260,6 +260,15 @@ class GoalResume(Base):
         self.assertIn("error:", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+    def test_undecodable_file_flag_is_2(self):
+        self.env["PYTHONUTF8"] = "1"
+        path = self.tmp / "invalid-utf8.txt"
+        path.write_bytes(b"\xff")
+        r = self.run_tool("opencode-goal-resume", "--file", path)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("cannot read --file", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
     def test_missing_file_flag_is_2(self):
         r = self.run_tool("opencode-goal-resume", "--file", self.tmp / "missing.txt")
         self.assertEqual(r.returncode, 2)
