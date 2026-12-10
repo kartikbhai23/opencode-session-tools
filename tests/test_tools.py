@@ -237,11 +237,13 @@ class Wake(Base):
         import datetime as dt
         state = Path(self.env["OPENCODE_TOOLS_STATE"])
         state.mkdir(parents=True, exist_ok=True)
+        self.env["TZ"] = "UTC"
         now_iso = dt.datetime.now().isoformat(timespec="seconds")
         lines = [
             "not json",
             "[1, 2]",
             json.dumps({"ts": 12345, "session": "sess-a", "result": "sent"}),
+            json.dumps({"ts": "0001-01-01T00:00:00+01:00", "session": "sess-a", "result": "sent", "key": "k1"}),
             json.dumps({"ts": "2026-12-07T10:00:00+00:00", "session": "sess-a", "result": "sent"}),
             json.dumps({"ts": now_iso, "session": "sess-a", "result": "sent", "key": "k1"}),
         ]
